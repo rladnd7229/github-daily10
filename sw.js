@@ -1,11 +1,12 @@
-const CACHE_NAME = "gh-daily10-v1";
+const CACHE_NAME = "gh-daily10-v2";
 const STATIC_ASSETS = [
   "./",
   "./index.html",
   "./style.css",
   "./app.js",
   "./manifest.webmanifest",
-  "./icon.svg"
+  "./icon.svg",
+  "./data/toolbox.json"
 ];
 
 self.addEventListener("install", (event) => {
