@@ -8,7 +8,39 @@
     nsfw: "ghd10_nsfw_enabled_v1",
     theme: "ghd10_theme_v1",
     chatHistory: "ghd10_chat_history_v1",
+    agentServer: "ghd10_agent_server_v1",
+    agentPin: "ghd10_agent_pin_v1",
+    liveMode: "ghd10_agent_mode_v1",
   };
+
+  const MAX_LIVE_POLLS = 95;
+  const LIVE_POLL_INTERVAL_MS = 2000;
+
+  function loadStr(key, fallback) {
+    if (typeof localStorage === "undefined") return fallback;
+    const raw = localStorage.getItem(key);
+    return raw !== null ? raw : fallback;
+  }
+
+  function normalizeServerUrl(url) {
+    return String(url || "").trim().replace(/\/+$/, "");
+  }
+
+  function sanitizeLoadedHistory(items) {
+    if (!Array.isArray(items)) return [];
+    return items.map((entry) => {
+      if (entry && entry.role === "bot-live" && entry.status === "running") {
+        return {
+          ...entry,
+          status: "error",
+          error: "화면이 새로고침되어 진행 상태를 이어받지 못했어요. 다시 요청해 주세요.",
+        };
+      }
+      return entry;
+    });
+  }
+
+  const savedMode = loadStr(STORAGE_KEYS.liveMode, "chat");
 
   const state = {
     activeTab: "Feed",
@@ -23,7 +55,7 @@
     savedSubTab: "repos",
     toolbox: [],
     toolboxCounts: { total: 0, daily10: 0, uploader_radar: 0, both: 0 },
-    chatHistory: loadJson(STORAGE_KEYS.chatHistory, []),
+    chatHistory: sanitizeLoadedHistory(loadJson(STORAGE_KEYS.chatHistory, [])),
     rubricOpen: false,
     // 19금 스위치 기본값 ON (사용자가 끌 생각 없음 명시)
     nsfwEnabled: loadBool(STORAGE_KEYS.nsfw, true),
@@ -31,6 +63,14 @@
     savedRepos: loadJson(STORAGE_KEYS.savedRepos, {}),
     savedGenius: loadJson(STORAGE_KEYS.savedGenius, {}),
     memos: loadJson(STORAGE_KEYS.memos, {}),
+    liveServerUrl: normalizeServerUrl(loadStr(STORAGE_KEYS.agentServer, "")),
+    livePin: loadStr(STORAGE_KEYS.agentPin, "").trim(),
+    liveStatus: "offline",
+    liveConfigOpen: false,
+    liveMode: savedMode === "edit" ? "edit" : "chat",
+    liveJobRunning: false,
+    livePollTimer: null,
+    openedFromLiveLink: false,
   };
 
   function loadJson(key, fallback) {
@@ -58,6 +98,9 @@
     localStorage.setItem(STORAGE_KEYS.nsfw, String(state.nsfwEnabled));
     localStorage.setItem(STORAGE_KEYS.theme, state.theme);
     localStorage.setItem(STORAGE_KEYS.chatHistory, JSON.stringify(state.chatHistory.slice(-30)));
+    localStorage.setItem(STORAGE_KEYS.agentServer, state.liveServerUrl);
+    localStorage.setItem(STORAGE_KEYS.agentPin, state.livePin);
+    localStorage.setItem(STORAGE_KEYS.liveMode, state.liveMode);
   }
 
   function esc(str) {
@@ -784,6 +827,114 @@
     `;
   }
 
+  function formatInlineMarkdown(escapedLine) {
+    return escapedLine
+      .replace(/`([^`]+)`/g, "<code>$1</code>")
+      .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+  }
+
+  function formatLiveReplyHtml(rawText) {
+    const lines = String(rawText || "").split(/\r?\n/);
+    const chunks = [];
+    let inList = false;
+
+    for (const rawLine of lines) {
+      const trimmed = rawLine.trim();
+      if (!trimmed) {
+        if (inList) {
+          chunks.push("</ul>");
+          inList = false;
+        }
+        continue;
+      }
+      const bulletMatch = trimmed.match(/^[-*•]\s+(.+)$/);
+      if (bulletMatch) {
+        if (!inList) {
+          chunks.push("<ul>");
+          inList = true;
+        }
+        chunks.push(`<li>${formatInlineMarkdown(esc(bulletMatch[1]))}</li>`);
+      } else {
+        if (inList) {
+          chunks.push("</ul>");
+          inList = false;
+        }
+        chunks.push(`<p>${formatInlineMarkdown(esc(trimmed))}</p>`);
+      }
+    }
+    if (inList) chunks.push("</ul>");
+    return chunks.join("") || `<p>${esc(rawText || "")}</p>`;
+  }
+
+  function renderLiveUi() {
+    const card = document.getElementById("liveConnectCard");
+    const statusText = document.getElementById("liveStatusText");
+    const offlineBanner = document.getElementById("liveOfflineBanner");
+    const modeBar = document.getElementById("liveModeBar");
+    const drawer = document.getElementById("liveConfigDrawer");
+    const configBtn = document.getElementById("liveConfigToggleBtn");
+    const serverInput = document.getElementById("liveServerInput");
+    const pinInput = document.getElementById("livePinInput");
+    const chatInput = document.getElementById("chatInput");
+    const sendBtn = document.getElementById("chatSendBtn");
+    const undoBtn = document.getElementById("liveUndoBtn");
+    if (!card || !statusText) return;
+
+    const connected = state.liveStatus === "connected";
+    card.classList.toggle("connected", connected);
+    card.classList.toggle("offline", !connected);
+    card.classList.toggle("auth-error", state.liveStatus === "auth_error");
+
+    if (state.liveStatus === "connected") {
+      statusText.textContent = "🟢 라이브 AI 연결됨 (상담 + 코드 자동수정·배포)";
+    } else if (state.liveStatus === "checking") {
+      statusText.textContent = "🟡 라이브 서버 연결 확인 중...";
+    } else if (state.liveStatus === "auth_error") {
+      statusText.textContent = "🔴 PIN 불일치 — ⚙️ 서버 연결에서 6자리 PIN 확인";
+    } else {
+      statusText.textContent = "⚪ 오프라인 모드 (키워드 공구 검색)";
+    }
+
+    if (offlineBanner) offlineBanner.classList.toggle("hidden", connected);
+    if (modeBar) modeBar.classList.toggle("hidden", !connected);
+
+    if (drawer && configBtn) {
+      drawer.classList.toggle("hidden", !state.liveConfigOpen);
+      configBtn.classList.toggle("active", state.liveConfigOpen);
+      configBtn.setAttribute("aria-expanded", String(state.liveConfigOpen));
+    }
+
+    if (serverInput && document.activeElement !== serverInput) {
+      serverInput.value = state.liveServerUrl;
+    }
+    if (pinInput && document.activeElement !== pinInput) {
+      pinInput.value = state.livePin;
+    }
+
+    document.querySelectorAll(".live-mode-btn").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.mode === state.liveMode);
+    });
+
+    if (chatInput) {
+      if (connected) {
+        chatInput.placeholder =
+          state.liveMode === "edit"
+            ? "바꾸고 싶은 디자인이나 추가할 기능을 말해보세요..."
+            : "궁금한 걸 편하게 물어보세요...";
+      } else {
+        chatInput.placeholder = "지금 만들고 싶은 작업이나 기능을 말해보세요...";
+      }
+    }
+
+    if (sendBtn) {
+      sendBtn.disabled = state.liveJobRunning;
+      sendBtn.textContent = state.liveJobRunning ? "진행 중" : "전송";
+    }
+    if (undoBtn) {
+      undoBtn.disabled = state.liveJobRunning;
+    }
+  }
+
   function renderBotHeader() {
     const el = document.getElementById("botToolboxSummary");
     if (!el) return;
@@ -794,6 +945,68 @@
     const both = Number(c.both) || 0;
     const overlapNote = both > 0 ? ` <span class="muted">(공통 ${both}개 병합)</span>` : "";
     el.innerHTML = `🧭 데일리10 <strong>${dCount}</strong>개 + 📺 업로더 <strong>${uCount}</strong>개 = 총 <strong>${tCount}</strong>개${overlapNote}`;
+    renderLiveUi();
+  }
+
+  function renderLiveBotBubble(entry) {
+    const isEdit = entry.mode === "edit";
+    if (entry.status === "running") {
+      return `
+        <div class="chat-msg bot">
+          <div class="chat-bubble">
+            <span class="live-reply-badge ${isEdit ? "edit" : "chat"}">${isEdit ? "🛠️ 코드 수정·배포 진행 중" : "💬 라이브 AI 답변 중"}</span>
+            <div class="live-pending-row">
+              <span class="live-spinner" aria-hidden="true"></span>
+              <span>${esc(entry.step || "잠시만 기다려 주세요...")}</span>
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
+    if (entry.status === "error") {
+      return `
+        <div class="chat-msg bot">
+          <div class="chat-bubble">
+            <span class="live-reply-badge err">⚠️ 처리 중 문제가 생겼어요</span>
+            <div class="live-reply-body">
+              <p>${esc(entry.error || "요청을 완료하지 못했습니다.")}</p>
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
+    const badgeText = isEdit ? "🛠️ 코드 수정 완료" : "💬 라이브 AI 답변";
+    const files = Array.isArray(entry.changed_files) ? entry.changed_files : [];
+    const fileChips = files
+      .map((f) => `<span class="live-file-chip">${esc(f)}</span>`)
+      .join("");
+    const deployBox =
+      entry.deployed || files.length
+        ? `
+          <div class="live-deploy-box">
+            <div class="live-deploy-head">
+              ${entry.deployed ? `🚀 GitHub Pages 배포 완료${entry.commit ? ` (${esc(entry.commit)})` : ""}` : "📝 변경된 파일"}
+            </div>
+            ${fileChips ? `<div class="live-file-chips">${fileChips}</div>` : ""}
+            <div class="live-deploy-actions">
+              <span class="live-deploy-hint">실제 반영까지 20~40초 걸릴 수 있어요</span>
+              <button class="live-refresh-btn js-live-refresh" type="button">🔄 새로고침</button>
+            </div>
+          </div>
+        `
+        : "";
+
+    return `
+      <div class="chat-msg bot">
+        <div class="chat-bubble">
+          <span class="live-reply-badge ${isEdit ? "edit" : "chat"}">${badgeText}</span>
+          <div class="live-reply-body">${formatLiveReplyHtml(entry.reply)}</div>
+          ${deployBox}
+        </div>
+      </div>
+    `;
   }
 
   function renderChatHistory() {
@@ -802,12 +1015,17 @@
     const totalCount = state.toolbox.length;
 
     if (!state.chatHistory.length) {
+      const liveReady = state.liveStatus === "connected";
       container.innerHTML = `
         <div class="chat-msg bot">
           <div class="chat-bubble">
-            <div class="bot-reply-head">🤖 통합 공구함 추천 챗봇 준비 완료!</div>
-            <p style="margin:0 0 6px;">현재 공구함에 모인 <strong>${esc(totalCount)}개</strong> 툴 중에서 지금 하려는 작업에 <strong>40점 이상</strong> 딱 맞는 도구만 골라드려요.</p>
-            <p style="margin:0;color:var(--text-muted);font-size:13px;">위 예시 질문을 눌러보거나, 아래 입력창에 만들고 싶은 기능을 적어보세요.</p>
+            <div class="bot-reply-head">${liveReady ? "🟢 라이브 AI 비서 연결 완료!" : "🤖 통합 공구함 추천 챗봇 준비 완료!"}</div>
+            <p style="margin:0 0 6px;">${
+              liveReady
+                ? "지금 사이트 상태와 공구함 <strong>" + esc(totalCount) + "개</strong> 툴을 바탕으로 편하게 상담하고, <strong>🛠️ 코드 수정·배포</strong> 모드에서는 화면·기능도 바로 고칠 수 있어요."
+                : "현재 공구함에 모인 <strong>" + esc(totalCount) + "개</strong> 툴 중에서 지금 하려는 작업에 <strong>40점 이상</strong> 딱 맞는 도구만 골라드려요."
+            }</p>
+            <p style="margin:0;color:var(--text-muted);font-size:13px;">위 예시 질문을 눌러보거나, 아래 입력창에 궁금한 점이나 바꾸고 싶은 기능을 적어보세요.</p>
           </div>
         </div>
       `;
@@ -822,6 +1040,9 @@
               <div class="chat-bubble">${esc(entry.text)}</div>
             </div>
           `;
+        }
+        if (entry.role === "bot-live") {
+          return renderLiveBotBubble(entry);
         }
         const res = entry.result || {};
         const high = res.high || [];
@@ -884,9 +1105,281 @@
       .join("");
   }
 
+  function scrollChatToBottom() {
+    const chatEl = document.getElementById("chatMessages");
+    if (chatEl && chatEl.lastElementChild) {
+      chatEl.lastElementChild.scrollIntoView({ behavior: "smooth", block: "end" });
+    }
+  }
+
+  async function checkLiveConnection({ silent = false } = {}) {
+    const url = normalizeServerUrl(state.liveServerUrl);
+    if (!url) {
+      state.liveStatus = "offline";
+      renderLiveUi();
+      return false;
+    }
+    state.liveServerUrl = url;
+    state.liveStatus = "checking";
+    renderLiveUi();
+
+    const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), 5000) : null;
+    try {
+      const headers = {};
+      if (state.livePin) headers["X-Agent-Pin"] = state.livePin;
+      const resp = await fetch(`${url}/api/health`, {
+        method: "GET",
+        headers,
+        cache: "no-store",
+        signal: controller ? controller.signal : undefined,
+      });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const data = await resp.json();
+      if (!data || !data.ok) throw new Error("서버 상태 확인 실패");
+
+      if (!state.livePin || data.auth_ok === false) {
+        state.liveStatus = "auth_error";
+        renderLiveUi();
+        if (!silent) showToast("🔴 보안 PIN 6자리를 다시 확인해 주세요");
+        return false;
+      }
+
+      state.liveStatus = "connected";
+      saveState();
+      renderLiveUi();
+      if (!state.chatHistory.length) renderChatHistory();
+      if (!silent) showToast("🟢 라이브 AI 서버에 연결되었어요!");
+      return true;
+    } catch {
+      state.liveStatus = "offline";
+      renderLiveUi();
+      if (!silent) showToast("⚪ 라이브 서버에 연결할 수 없어요 (PC 실행 확인)");
+      return false;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  function stopLivePolling() {
+    if (state.livePollTimer) {
+      clearTimeout(state.livePollTimer);
+      state.livePollTimer = null;
+    }
+  }
+
+  async function runLiveChatQuery(query) {
+    if (state.liveJobRunning) {
+      showToast("이전 요청이 끝날 때까지 잠시 기다려 주세요");
+      return;
+    }
+    const mode = state.liveMode === "edit" ? "edit" : "chat";
+    const entryId = `live_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+
+    state.liveJobRunning = true;
+    state.chatHistory.push({ role: "user", text: query, mode, at: Date.now() });
+    state.chatHistory.push({
+      id: entryId,
+      role: "bot-live",
+      mode,
+      status: "running",
+      step: mode === "edit" ? "PC 에이전트에 코드 수정을 요청하는 중..." : "PC AI 비서에 질문을 보내는 중...",
+      reply: "",
+      changed_files: [],
+      deployed: false,
+      commit: "",
+      error: "",
+      at: Date.now(),
+    });
+    if (state.chatHistory.length > 30) {
+      state.chatHistory = state.chatHistory.slice(-30);
+    }
+    saveState();
+    renderLiveUi();
+    renderChatHistory();
+    scrollChatToBottom();
+
+    const finishEntry = (patch) => {
+      const target = state.chatHistory.find((item) => item.id === entryId);
+      if (target) Object.assign(target, patch);
+      state.liveJobRunning = false;
+      stopLivePolling();
+      saveState();
+      renderLiveUi();
+      renderChatHistory();
+      scrollChatToBottom();
+    };
+
+    try {
+      const resp = await fetch(`${state.liveServerUrl}/api/chat`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Agent-Pin": state.livePin,
+        },
+        body: JSON.stringify({ message: query, mode }),
+      });
+
+      if (resp.status === 401) {
+        state.liveStatus = "auth_error";
+        finishEntry({
+          status: "error",
+          error: "보안 PIN이 맞지 않아요. 위 '⚙️ 서버 연결'에서 6자리 PIN을 다시 확인해 주세요.",
+        });
+        return;
+      }
+
+      const startData = await resp.json().catch(() => ({}));
+      if (!resp.ok || !startData.job_id) {
+        finishEntry({
+          status: "error",
+          error: startData.error || `요청 시작에 실패했어요 (HTTP ${resp.status})`,
+        });
+        return;
+      }
+
+      const jobId = startData.job_id;
+      let pollCount = 0;
+
+      const pollOnce = async () => {
+        pollCount += 1;
+        if (pollCount > MAX_LIVE_POLLS) {
+          finishEntry({
+            status: "error",
+            error: "응답 대기 시간(190초)이 초과되었어요. 잠시 후 다시 시도해 주세요.",
+          });
+          return;
+        }
+
+        try {
+          const jobResp = await fetch(`${state.liveServerUrl}/api/jobs/${encodeURIComponent(jobId)}`, {
+            method: "GET",
+            headers: { "X-Agent-Pin": state.livePin },
+            cache: "no-store",
+          });
+          if (jobResp.status === 401) {
+            state.liveStatus = "auth_error";
+            finishEntry({ status: "error", error: "보안 PIN 인증이 만료되었거나 틀렸습니다." });
+            return;
+          }
+          const job = await jobResp.json().catch(() => ({}));
+          if (!jobResp.ok) {
+            finishEntry({ status: "error", error: job.error || `작업 조회 실패 (HTTP ${jobResp.status})` });
+            return;
+          }
+
+          if (job.status === "done") {
+            finishEntry({
+              status: "done",
+              step: job.step || "완료",
+              reply: job.reply || "",
+              changed_files: Array.isArray(job.changed_files) ? job.changed_files : [],
+              deployed: Boolean(job.deployed),
+              commit: job.commit || "",
+            });
+            return;
+          }
+
+          if (job.status === "error") {
+            finishEntry({
+              status: "error",
+              error: job.error || "요청 처리에 실패했어요.",
+            });
+            return;
+          }
+
+          const target = state.chatHistory.find((item) => item.id === entryId);
+          if (target && job.step && target.step !== job.step) {
+            target.step = job.step;
+            renderChatHistory();
+          }
+        } catch (err) {
+          if (pollCount >= 4) {
+            finishEntry({
+              status: "error",
+              error: `서버 연결이 중간에 끊겼어요 (${err && err.message ? err.message : "네트워크 오류"})`,
+            });
+            return;
+          }
+        }
+
+        state.livePollTimer = setTimeout(pollOnce, LIVE_POLL_INTERVAL_MS);
+      };
+
+      state.livePollTimer = setTimeout(pollOnce, LIVE_POLL_INTERVAL_MS);
+    } catch (err) {
+      finishEntry({
+        status: "error",
+        error: `라이브 서버에 닿지 못했어요 (${err && err.message ? err.message : "연결 오류"}). PC 서버가 켜져 있는지 확인해 주세요.`,
+      });
+    }
+  }
+
+  async function handleLiveUndo() {
+    if (state.liveStatus !== "connected" || state.liveJobRunning) return;
+    if (typeof window !== "undefined" && typeof window.confirm === "function") {
+      if (!window.confirm("방금 수정한 내용을 직전 버전으로 되돌리고 다시 배포할까요?")) {
+        return;
+      }
+    }
+
+    const undoBtn = document.getElementById("liveUndoBtn");
+    state.liveJobRunning = true;
+    renderLiveUi();
+    if (undoBtn) undoBtn.textContent = "되돌리는 중...";
+
+    try {
+      const resp = await fetch(`${state.liveServerUrl}/api/undo`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Agent-Pin": state.livePin,
+        },
+        body: "{}",
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (resp.status === 401) {
+        state.liveStatus = "auth_error";
+        showToast("🔴 PIN 인증에 실패했어요");
+        return;
+      }
+      if (!resp.ok || !data.ok) {
+        showToast(data.error || "되돌리기에 실패했어요");
+        return;
+      }
+      state.chatHistory.push({
+        role: "bot-live",
+        mode: "edit",
+        status: "done",
+        reply: data.reply || "직전 버전으로 되돌렸어요.",
+        changed_files: Array.isArray(data.changed_files) ? data.changed_files : [],
+        deployed: Boolean(data.deployed),
+        commit: data.commit || "",
+        at: Date.now(),
+      });
+      if (state.chatHistory.length > 30) state.chatHistory = state.chatHistory.slice(-30);
+      saveState();
+      renderChatHistory();
+      scrollChatToBottom();
+      showToast("↩️ 직전 버전으로 되돌리고 배포했어요!");
+    } catch {
+      showToast("되돌리기 요청 중 연결 오류가 났어요");
+    } finally {
+      state.liveJobRunning = false;
+      if (undoBtn) undoBtn.textContent = "↩️ 되돌리기";
+      renderLiveUi();
+    }
+  }
+
   function handleBotQuery(rawQuery) {
     const query = String(rawQuery || "").trim();
     if (!query) return;
+
+    if (state.liveStatus === "connected" && state.liveServerUrl && state.livePin) {
+      runLiveChatQuery(query);
+      return;
+    }
+
     if (!state.toolbox.length) {
       showToast("공구함 데이터를 불러오는 중이에요");
       return;
@@ -900,11 +1393,7 @@
     }
     saveState();
     renderChatHistory();
-
-    const chatEl = document.getElementById("chatMessages");
-    if (chatEl && chatEl.lastElementChild) {
-      chatEl.lastElementChild.scrollIntoView({ behavior: "smooth", block: "end" });
-    }
+    scrollChatToBottom();
   }
 
   function switchTab(tabName) {
@@ -1087,11 +1576,79 @@
     });
 
     document.getElementById("botClearBtn").addEventListener("click", () => {
+      stopLivePolling();
+      state.liveJobRunning = false;
       state.chatHistory = [];
       saveState();
+      renderLiveUi();
       renderChatHistory();
       showToast("🗑️ 대화 기록을 비웠어요");
     });
+
+    const liveConfigBtn = document.getElementById("liveConfigToggleBtn");
+    if (liveConfigBtn) {
+      liveConfigBtn.addEventListener("click", () => {
+        state.liveConfigOpen = !state.liveConfigOpen;
+        renderLiveUi();
+      });
+    }
+
+    const liveSaveBtn = document.getElementById("liveSaveTestBtn");
+    if (liveSaveBtn) {
+      liveSaveBtn.addEventListener("click", async () => {
+        const rawUrl = normalizeServerUrl(document.getElementById("liveServerInput").value);
+        const rawPin = document.getElementById("livePinInput").value.trim();
+        if (!rawUrl || !/^https?:\/\/.+/i.test(rawUrl)) {
+          showToast("http:// 또는 https://로 시작하는 서버 주소를 입력해 주세요");
+          return;
+        }
+        if (!/^\d{6}$/.test(rawPin)) {
+          showToast("6자리 숫자 PIN을 입력해 주세요");
+          return;
+        }
+        state.liveServerUrl = rawUrl;
+        state.livePin = rawPin;
+        saveState();
+        const ok = await checkLiveConnection({ silent: false });
+        if (ok) {
+          state.liveConfigOpen = false;
+          renderLiveUi();
+        }
+      });
+    }
+
+    const liveDisconnectBtn = document.getElementById("liveDisconnectBtn");
+    if (liveDisconnectBtn) {
+      liveDisconnectBtn.addEventListener("click", () => {
+        stopLivePolling();
+        state.liveJobRunning = false;
+        state.liveServerUrl = "";
+        state.livePin = "";
+        state.liveStatus = "offline";
+        state.liveConfigOpen = false;
+        saveState();
+        renderLiveUi();
+        renderChatHistory();
+        showToast("⚪ 오프라인 모드로 전환했어요");
+      });
+    }
+
+    const liveModeBar = document.getElementById("liveModeBar");
+    if (liveModeBar) {
+      liveModeBar.addEventListener("click", (e) => {
+        const modeBtn = e.target.closest(".live-mode-btn");
+        if (!modeBtn) return;
+        const nextMode = modeBtn.dataset.mode === "edit" ? "edit" : "chat";
+        state.liveMode = nextMode;
+        saveState();
+        renderLiveUi();
+      });
+    }
+
+    const liveUndoBtn = document.getElementById("liveUndoBtn");
+    if (liveUndoBtn) {
+      liveUndoBtn.addEventListener("click", handleLiveUndo);
+    }
 
     document.getElementById("botQuickChips").addEventListener("click", (e) => {
       const chip = e.target.closest(".quick-chip");
@@ -1187,6 +1744,21 @@
           const txt = `[천재관점 #${found.id}] ${found.title}\n- 새 관점: ${found.genius_view}\n- 10살 비유: ${found.kid_analogy}`;
           navigator.clipboard.writeText(txt).then(() => showToast("📋 아이디어를 복사했어요!"));
         }
+        return;
+      }
+
+      const refreshBtn = e.target.closest(".js-live-refresh");
+      if (refreshBtn) {
+        const reloadNow = () => window.location.reload();
+        if ("serviceWorker" in navigator) {
+          navigator.serviceWorker
+            .getRegistration()
+            .then((reg) => (reg ? reg.update() : null))
+            .catch(() => {})
+            .finally(reloadNow);
+        } else {
+          reloadNow();
+        }
       }
     });
 
@@ -1234,6 +1806,24 @@
     });
   }
 
+  function applyLiveUrlParams() {
+    if (typeof window === "undefined" || !window.location) return;
+    const params = new URLSearchParams(window.location.search);
+    const serverParam = normalizeServerUrl(params.get("server") || "");
+    const pinParam = String(params.get("pin") || "").trim();
+    if (!serverParam || !/^https?:\/\/.+/i.test(serverParam)) return;
+
+    state.liveServerUrl = serverParam;
+    if (pinParam) state.livePin = pinParam;
+    state.openedFromLiveLink = true;
+    saveState();
+
+    if (window.history && typeof window.history.replaceState === "function") {
+      const cleanUrl = window.location.pathname + (window.location.hash || "");
+      window.history.replaceState({}, document.title, cleanUrl);
+    }
+  }
+
   function registerSW() {
     if ("serviceWorker" in navigator) {
       navigator.serviceWorker.register("./sw.js").catch(() => {});
@@ -1245,10 +1835,18 @@
   }
 
   if (typeof document !== "undefined") {
+    applyLiveUrlParams();
     applyTheme();
     applyNsfwUi();
     bindEvents();
+    if (state.openedFromLiveLink) {
+      switchTab("Chatbot");
+    }
+    renderLiveUi();
     initData();
+    if (state.liveServerUrl) {
+      checkLiveConnection({ silent: !state.openedFromLiveLink });
+    }
     registerSW();
   }
 })();

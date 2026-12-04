@@ -1,4 +1,4 @@
-const CACHE_NAME = "gh-daily10-v2";
+const CACHE_NAME = "gh-daily10-v3";
 const STATIC_ASSETS = [
   "./",
   "./index.html",
@@ -27,22 +27,26 @@ self.addEventListener("activate", (event) => {
 
 self.addEventListener("fetch", (event) => {
   const url = new URL(event.request.url);
-  // 데이터 JSON은 최신 우선(Network-First), 오프라인(지하철 터널)이면 캐시 폴백
-  if (url.pathname.includes("/data/")) {
-    event.respondWith(
-      fetch(event.request)
-        .then((resp) => {
-          const clone = resp.clone();
-          caches.open(CACHE_NAME).then((cache) => cache.put(event.request, clone));
-          return resp;
-        })
-        .catch(() => caches.match(event.request))
-    );
+
+  // 비-GET 요청, API 호출, 외부 도메인(터널 등)은 서비스 워커가 가로채지 않는다
+  if (
+    event.request.method !== "GET" ||
+    url.origin !== self.location.origin ||
+    url.pathname.startsWith("/api/")
+  ) {
     return;
   }
 
-  // 앱 껍데기는 캐시 우선(Cache-First)
+  // 데이터 JSON 및 앱 파일 모두 최신 우선(Network-First), 오프라인이면 캐시 폴백
   event.respondWith(
-    caches.match(event.request).then((cached) => cached || fetch(event.request))
+    fetch(event.request)
+      .then((resp) => {
+        if (resp && resp.ok) {
+          const clone = resp.clone();
+          caches.open(CACHE_NAME).then((cache) => cache.put(event.request, clone));
+        }
+        return resp;
+      })
+      .catch(() => caches.match(event.request))
   );
 });

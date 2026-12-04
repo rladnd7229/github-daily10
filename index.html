@@ -90,6 +90,47 @@
 
       <!-- 탭 3: 🤖 툴 추천 챗봇 -->
       <section id="tabChatbot" class="tab-panel chatbot-panel" aria-label="스마트 툴 추천 챗봇">
+        <!-- 🔌 라이브 AI 연결 카드 -->
+        <div id="liveConnectCard" class="live-card offline">
+          <div class="live-card-head">
+            <div class="live-status-wrap">
+              <span id="liveStatusText" class="live-status-text">⚪ 오프라인 모드 (키워드 공구 검색)</span>
+            </div>
+            <button id="liveConfigToggleBtn" class="bot-mini-btn" type="button" aria-expanded="false">
+              ⚙️ 서버 연결
+            </button>
+          </div>
+
+          <div id="liveOfflineBanner" class="live-offline-banner">
+            자연어 대화·자동 수정을 쓰려면 <strong>라이브 서버</strong>를 연결하세요. (미연결 시 57개 오프라인 공구 추천 모드로 동작합니다)
+          </div>
+
+          <div id="liveModeBar" class="live-mode-bar hidden">
+            <div class="live-mode-seg" role="group" aria-label="라이브 챗봇 모드">
+              <button class="live-mode-btn active" data-mode="chat" type="button">💬 AI 상담·대화</button>
+              <button class="live-mode-btn" data-mode="edit" type="button">🛠️ 코드 수정·배포</button>
+            </div>
+            <button id="liveUndoBtn" class="live-undo-btn" type="button" title="직전 수정 버전으로 되돌리기">
+              ↩️ 되돌리기
+            </button>
+          </div>
+
+          <div id="liveConfigDrawer" class="live-config-drawer hidden">
+            <label class="live-field">
+              <span>서버 주소 (Cloudflare 터널 또는 로컬 URL)</span>
+              <input id="liveServerInput" class="live-input" type="url" placeholder="https://xxxx.trycloudflare.com" autocomplete="off" />
+            </label>
+            <label class="live-field">
+              <span>보안 PIN (6자리 숫자)</span>
+              <input id="livePinInput" class="live-input" type="password" inputmode="numeric" maxlength="6" placeholder="예: 123456" autocomplete="off" />
+            </label>
+            <div class="live-config-actions">
+              <button id="liveSaveTestBtn" class="action-btn primary" type="button">💾 저장·테스트</button>
+              <button id="liveDisconnectBtn" class="action-btn secondary" type="button">🔌 연결 해제</button>
+            </div>
+          </div>
+        </div>
+
         <div class="bot-top-bar">
           <div class="bot-summary-row">
             <div id="botToolboxSummary" class="bot-summary-text">
