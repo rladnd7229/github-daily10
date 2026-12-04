@@ -1,4 +1,4 @@
-const CACHE_NAME = "gh-daily10-v3";
+const CACHE_NAME = "gh-daily10-v4";
 const STATIC_ASSETS = [
   "./",
   "./index.html",

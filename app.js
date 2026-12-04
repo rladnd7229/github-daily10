@@ -13,8 +13,9 @@
     liveMode: "ghd10_agent_mode_v1",
   };
 
-  const MAX_LIVE_POLLS = 95;
+  const MAX_LIVE_POLLS = 185;
   const LIVE_POLL_INTERVAL_MS = 2000;
+  const MAX_CONSECUTIVE_POLL_ERRORS = 10;
 
   function loadStr(key, fallback) {
     if (typeof localStorage === "undefined") return fallback;
@@ -28,12 +29,21 @@
 
   function sanitizeLoadedHistory(items) {
     if (!Array.isArray(items)) return [];
+    const now = Date.now();
     return items.map((entry) => {
       if (entry && entry.role === "bot-live" && entry.status === "running") {
+        const ageMs = now - Number(entry.at || 0);
+        // job_id가 있고 10분 이내라면 새로고침·화면 꺼짐 뒤에도 자동 이어받기
+        if (entry.job_id && ageMs < 10 * 60 * 1000) {
+          return {
+            ...entry,
+            step: "PC에서 진행 중인 작업을 다시 확인하고 있어요...",
+          };
+        }
         return {
           ...entry,
           status: "error",
-          error: "화면이 새로고침되어 진행 상태를 이어받지 못했어요. 다시 요청해 주세요.",
+          error: "오래 전 시작된 작업이라 진행 기록이 만료되었어요. (원인: 10분 이상 경과 또는 작업 번호 없음)",
         };
       }
       return entry;
@@ -70,7 +80,10 @@
     liveMode: savedMode === "edit" ? "edit" : "chat",
     liveJobRunning: false,
     livePollTimer: null,
+    livePollKick: null,
     openedFromLiveLink: false,
+    pendingImageData: "",
+    pendingImageName: "",
   };
 
   function loadJson(key, fallback) {
@@ -97,7 +110,14 @@
     localStorage.setItem(STORAGE_KEYS.memos, JSON.stringify(state.memos));
     localStorage.setItem(STORAGE_KEYS.nsfw, String(state.nsfwEnabled));
     localStorage.setItem(STORAGE_KEYS.theme, state.theme);
-    localStorage.setItem(STORAGE_KEYS.chatHistory, JSON.stringify(state.chatHistory.slice(-30)));
+    const persistHistory = state.chatHistory.slice(-30).map((entry) => {
+      if (entry && entry.imageDataUrl) {
+        const { imageDataUrl, ...rest } = entry;
+        return rest;
+      }
+      return entry;
+    });
+    localStorage.setItem(STORAGE_KEYS.chatHistory, JSON.stringify(persistHistory));
     localStorage.setItem(STORAGE_KEYS.agentServer, state.liveServerUrl);
     localStorage.setItem(STORAGE_KEYS.agentPin, state.livePin);
     localStorage.setItem(STORAGE_KEYS.liveMode, state.liveMode);
@@ -1035,9 +1055,14 @@
     container.innerHTML = state.chatHistory
       .map((entry) => {
         if (entry.role === "user") {
+          const imgHtml = entry.imageDataUrl
+            ? `<img class="chat-user-img" src="${entry.imageDataUrl}" alt="첨부 사진" />`
+            : entry.hasImage
+              ? `<div class="chat-user-img-badge">📷 ${esc(entry.imageName || "사진 첨부됨")}</div>`
+              : "";
           return `
             <div class="chat-msg user">
-              <div class="chat-bubble">${esc(entry.text)}</div>
+              <div class="chat-bubble">${imgHtml}${esc(entry.text)}</div>
             </div>
           `;
         }
@@ -1166,24 +1191,255 @@
       clearTimeout(state.livePollTimer);
       state.livePollTimer = null;
     }
+    state.livePollKick = null;
   }
 
-  async function runLiveChatQuery(query) {
+  function renderPendingImagePreview() {
+    const box = document.getElementById("chatImagePreview");
+    const thumb = document.getElementById("chatImageThumb");
+    const nameEl = document.getElementById("chatImageName");
+    const btn = document.getElementById("chatImageBtn");
+    if (!box || !thumb || !nameEl) return;
+    if (state.pendingImageData) {
+      thumb.src = state.pendingImageData;
+      nameEl.textContent = state.pendingImageName || "사진 첨부됨";
+      box.classList.remove("hidden");
+      if (btn) btn.classList.add("has-image");
+    } else {
+      thumb.removeAttribute("src");
+      box.classList.add("hidden");
+      if (btn) btn.classList.remove("has-image");
+    }
+  }
+
+  function clearPendingImage() {
+    state.pendingImageData = "";
+    state.pendingImageName = "";
+    const input = document.getElementById("chatImageInput");
+    if (input) input.value = "";
+    renderPendingImagePreview();
+  }
+
+  function compressImageFile(file) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onerror = () => reject(new Error("사진을 읽지 못했어요"));
+      reader.onload = () => {
+        const src = String(reader.result || "");
+        const img = new Image();
+        img.onerror = () => reject(new Error("이미지 형식을 해석하지 못했어요"));
+        img.onload = () => {
+          const maxSide = 1280;
+          let w = img.naturalWidth || img.width || 800;
+          let h = img.naturalHeight || img.height || 800;
+          if (w > maxSide || h > maxSide) {
+            const scale = maxSide / Math.max(w, h);
+            w = Math.max(1, Math.round(w * scale));
+            h = Math.max(1, Math.round(h * scale));
+          }
+          const canvas = document.createElement("canvas");
+          canvas.width = w;
+          canvas.height = h;
+          const ctx = canvas.getContext("2d");
+          if (!ctx) {
+            resolve(src);
+            return;
+          }
+          ctx.drawImage(img, 0, 0, w, h);
+          try {
+            const dataUrl = canvas.toDataURL("image/jpeg", 0.82);
+            resolve(dataUrl);
+          } catch {
+            resolve(src);
+          }
+        };
+        img.src = src;
+      };
+      reader.readAsDataURL(file);
+    });
+  }
+
+  function startLiveJobPolling(entryId, jobId) {
+    stopLivePolling();
+    state.liveJobRunning = true;
+    renderLiveUi();
+
+    const finishEntry = (patch) => {
+      const target = state.chatHistory.find((item) => item.id === entryId);
+      if (target) Object.assign(target, patch);
+      state.liveJobRunning = false;
+      stopLivePolling();
+      saveState();
+      renderLiveUi();
+      renderChatHistory();
+      scrollChatToBottom();
+    };
+
+    let pollCount = 0;
+    let consecutiveErrors = 0;
+    let inFlight = false;
+
+    const scheduleNext = (delayMs) => {
+      if (!state.liveJobRunning) return;
+      if (state.livePollTimer) clearTimeout(state.livePollTimer);
+      state.livePollTimer = setTimeout(pollOnce, delayMs);
+    };
+
+    const pollOnce = async () => {
+      if (!state.liveJobRunning || inFlight) return;
+      inFlight = true;
+      pollCount += 1;
+
+      if (pollCount > MAX_LIVE_POLLS) {
+        inFlight = false;
+        finishEntry({
+          status: "error",
+          error:
+            "응답 대기 시간(6분)이 초과되었어요. (원인: PC 작업이 너무 오래 걸리거나 응답이 멈췄습니다. PC에서 작업이 끝났는지 확인해 주세요.)",
+        });
+        return;
+      }
+
+      try {
+        const jobResp = await fetch(`${state.liveServerUrl}/api/jobs/${encodeURIComponent(jobId)}`, {
+          method: "GET",
+          headers: { "X-Agent-Pin": state.livePin },
+          cache: "no-store",
+        });
+
+        consecutiveErrors = 0;
+
+        if (jobResp.status === 401) {
+          state.liveStatus = "auth_error";
+          inFlight = false;
+          finishEntry({
+            status: "error",
+            error: "보안 PIN 인증이 맞지 않아요. (원인: PC 서버 PIN이 바뀌었거나 입력이 틀렸습니다. '⚙️ 서버 연결'에서 PIN을 확인해 주세요.)",
+          });
+          return;
+        }
+        if (jobResp.status === 404) {
+          inFlight = false;
+          finishEntry({
+            status: "error",
+            error: "진행 중이던 작업을 PC 서버에서 찾지 못했어요. (원인: PC 서버가 방금 재시작되어 이전 작업 기록이 초기화되었습니다.)",
+          });
+          return;
+        }
+
+        const job = await jobResp.json().catch(() => ({}));
+        if (!jobResp.ok) {
+          inFlight = false;
+          finishEntry({
+            status: "error",
+            error: job.error || `PC 서버가 오류를 반환했어요 (HTTP ${jobResp.status}).`,
+          });
+          return;
+        }
+
+        if (job.status === "done") {
+          inFlight = false;
+          finishEntry({
+            status: "done",
+            step: job.step || "완료",
+            reply: job.reply || "",
+            changed_files: Array.isArray(job.changed_files) ? job.changed_files : [],
+            deployed: Boolean(job.deployed),
+            commit: job.commit || "",
+          });
+          return;
+        }
+
+        if (job.status === "error") {
+          inFlight = false;
+          finishEntry({
+            status: "error",
+            error: job.error || "요청 처리 중 PC에서 오류가 발생했어요.",
+          });
+          return;
+        }
+
+        const target = state.chatHistory.find((item) => item.id === entryId);
+        if (target && job.step && target.step !== job.step) {
+          target.step = job.step;
+          renderChatHistory();
+        }
+      } catch (err) {
+        const isHidden = typeof document !== "undefined" && document.hidden;
+        if (!isHidden) {
+          consecutiveErrors += 1;
+          const target = state.chatHistory.find((item) => item.id === entryId);
+          if (target) {
+            target.step = `화면 전환/통신 흔들림으로 다시 연결 중... (${consecutiveErrors}/${MAX_CONSECUTIVE_POLL_ERRORS}) · PC 작업은 계속 진행돼요`;
+            renderChatHistory();
+          }
+          if (consecutiveErrors >= MAX_CONSECUTIVE_POLL_ERRORS) {
+            inFlight = false;
+            finishEntry({
+              status: "error",
+              error: `PC 서버와 20초 이상 연결이 끊겼어요 (${err && err.message ? err.message : "네트워크 오류"}). (원인: 휴대폰 인터넷 끊김, PC 절전 모드, 또는 터널 종료. PC에서 작업은 완료됐을 수 있으니 연결 확인 후 새로고침해 보세요.)`,
+            });
+            return;
+          }
+        }
+      } finally {
+        inFlight = false;
+      }
+
+      scheduleNext(LIVE_POLL_INTERVAL_MS);
+    };
+
+    state.livePollKick = () => {
+      if (!state.liveJobRunning) return;
+      consecutiveErrors = 0;
+      scheduleNext(150);
+    };
+
+    scheduleNext(LIVE_POLL_INTERVAL_MS);
+  }
+
+  function resumePendingLiveJob() {
+    if (state.liveJobRunning || state.liveStatus !== "connected") return;
+    for (let i = state.chatHistory.length - 1; i >= 0; i -= 1) {
+      const entry = state.chatHistory[i];
+      if (entry && entry.role === "bot-live" && entry.status === "running" && entry.job_id) {
+        startLiveJobPolling(entry.id, entry.job_id);
+        return;
+      }
+    }
+  }
+
+  async function runLiveChatQuery(query, imageData = "", imageName = "") {
     if (state.liveJobRunning) {
       showToast("이전 요청이 끝날 때까지 잠시 기다려 주세요");
       return;
     }
     const mode = state.liveMode === "edit" ? "edit" : "chat";
     const entryId = `live_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    const hasImage = Boolean(imageData);
 
     state.liveJobRunning = true;
-    state.chatHistory.push({ role: "user", text: query, mode, at: Date.now() });
+    state.chatHistory.push({
+      role: "user",
+      text: query || "📷 사진을 보냈어요",
+      mode,
+      hasImage,
+      imageName: imageName || "",
+      imageDataUrl: imageData || "",
+      at: Date.now(),
+    });
     state.chatHistory.push({
       id: entryId,
       role: "bot-live",
       mode,
       status: "running",
-      step: mode === "edit" ? "PC 에이전트에 코드 수정을 요청하는 중..." : "PC AI 비서에 질문을 보내는 중...",
+      job_id: "",
+      step:
+        mode === "edit"
+          ? "PC 에이전트에 코드 수정을 요청하는 중... (화면이 꺼져도 PC에서 계속 진행돼요)"
+          : hasImage
+            ? "PC AI 비서에 사진과 질문을 보내는 중..."
+            : "PC AI 비서에 질문을 보내는 중...",
       reply: "",
       changed_files: [],
       deployed: false,
@@ -1199,9 +1455,12 @@
     renderChatHistory();
     scrollChatToBottom();
 
-    const finishEntry = (patch) => {
+    const failBeforeStart = (errorMsg) => {
       const target = state.chatHistory.find((item) => item.id === entryId);
-      if (target) Object.assign(target, patch);
+      if (target) {
+        target.status = "error";
+        target.error = errorMsg;
+      }
       state.liveJobRunning = false;
       stopLivePolling();
       saveState();
@@ -1211,107 +1470,44 @@
     };
 
     try {
+      const payload = { message: query, mode };
+      if (hasImage) {
+        payload.image_data = imageData;
+        payload.image_name = imageName || "photo.jpg";
+      }
       const resp = await fetch(`${state.liveServerUrl}/api/chat`, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
           "X-Agent-Pin": state.livePin,
         },
-        body: JSON.stringify({ message: query, mode }),
+        body: JSON.stringify(payload),
       });
 
       if (resp.status === 401) {
         state.liveStatus = "auth_error";
-        finishEntry({
-          status: "error",
-          error: "보안 PIN이 맞지 않아요. 위 '⚙️ 서버 연결'에서 6자리 PIN을 다시 확인해 주세요.",
-        });
+        failBeforeStart(
+          "보안 PIN이 맞지 않아요. (원인: PC 서버 PIN과 불일치. 위 '⚙️ 서버 연결'에서 6자리 PIN을 확인해 주세요.)"
+        );
         return;
       }
 
       const startData = await resp.json().catch(() => ({}));
       if (!resp.ok || !startData.job_id) {
-        finishEntry({
-          status: "error",
-          error: startData.error || `요청 시작에 실패했어요 (HTTP ${resp.status})`,
-        });
+        failBeforeStart(startData.error || `요청 시작에 실패했어요 (HTTP ${resp.status}).`);
         return;
       }
 
-      const jobId = startData.job_id;
-      let pollCount = 0;
-
-      const pollOnce = async () => {
-        pollCount += 1;
-        if (pollCount > MAX_LIVE_POLLS) {
-          finishEntry({
-            status: "error",
-            error: "응답 대기 시간(190초)이 초과되었어요. 잠시 후 다시 시도해 주세요.",
-          });
-          return;
-        }
-
-        try {
-          const jobResp = await fetch(`${state.liveServerUrl}/api/jobs/${encodeURIComponent(jobId)}`, {
-            method: "GET",
-            headers: { "X-Agent-Pin": state.livePin },
-            cache: "no-store",
-          });
-          if (jobResp.status === 401) {
-            state.liveStatus = "auth_error";
-            finishEntry({ status: "error", error: "보안 PIN 인증이 만료되었거나 틀렸습니다." });
-            return;
-          }
-          const job = await jobResp.json().catch(() => ({}));
-          if (!jobResp.ok) {
-            finishEntry({ status: "error", error: job.error || `작업 조회 실패 (HTTP ${jobResp.status})` });
-            return;
-          }
-
-          if (job.status === "done") {
-            finishEntry({
-              status: "done",
-              step: job.step || "완료",
-              reply: job.reply || "",
-              changed_files: Array.isArray(job.changed_files) ? job.changed_files : [],
-              deployed: Boolean(job.deployed),
-              commit: job.commit || "",
-            });
-            return;
-          }
-
-          if (job.status === "error") {
-            finishEntry({
-              status: "error",
-              error: job.error || "요청 처리에 실패했어요.",
-            });
-            return;
-          }
-
-          const target = state.chatHistory.find((item) => item.id === entryId);
-          if (target && job.step && target.step !== job.step) {
-            target.step = job.step;
-            renderChatHistory();
-          }
-        } catch (err) {
-          if (pollCount >= 4) {
-            finishEntry({
-              status: "error",
-              error: `서버 연결이 중간에 끊겼어요 (${err && err.message ? err.message : "네트워크 오류"})`,
-            });
-            return;
-          }
-        }
-
-        state.livePollTimer = setTimeout(pollOnce, LIVE_POLL_INTERVAL_MS);
-      };
-
-      state.livePollTimer = setTimeout(pollOnce, LIVE_POLL_INTERVAL_MS);
+      const target = state.chatHistory.find((item) => item.id === entryId);
+      if (target) {
+        target.job_id = startData.job_id;
+        saveState();
+      }
+      startLiveJobPolling(entryId, startData.job_id);
     } catch (err) {
-      finishEntry({
-        status: "error",
-        error: `라이브 서버에 닿지 못했어요 (${err && err.message ? err.message : "연결 오류"}). PC 서버가 켜져 있는지 확인해 주세요.`,
-      });
+      failBeforeStart(
+        `라이브 서버에 닿지 못했어요 (${err && err.message ? err.message : "연결 오류"}). (원인: PC 서버가 꺼져 있거나 Cloudflare 터널 주소가 만료되었습니다.)`
+      );
     }
   }
 
@@ -1371,13 +1567,19 @@
     }
   }
 
-  function handleBotQuery(rawQuery) {
+  function handleBotQuery(rawQuery, imageData = "", imageName = "") {
     const query = String(rawQuery || "").trim();
-    if (!query) return;
+    const hasImage = Boolean(imageData);
+    if (!query && !hasImage) return;
 
     if (state.liveStatus === "connected" && state.liveServerUrl && state.livePin) {
-      runLiveChatQuery(query);
+      runLiveChatQuery(query, imageData, imageName);
       return;
+    }
+
+    if (hasImage) {
+      showToast("📷 사진 첨부는 라이브 AI 서버 연결 시 사용할 수 있어요");
+      if (!query) return;
     }
 
     if (!state.toolbox.length) {
@@ -1657,13 +1859,64 @@
       handleBotQuery(q);
     });
 
+    const chatImageBtn = document.getElementById("chatImageBtn");
+    const chatImageInput = document.getElementById("chatImageInput");
+    const chatImageClearBtn = document.getElementById("chatImageClearBtn");
+
+    if (chatImageBtn && chatImageInput) {
+      chatImageBtn.addEventListener("click", () => {
+        if (state.liveJobRunning) return;
+        chatImageInput.click();
+      });
+      chatImageInput.addEventListener("change", async (e) => {
+        const file = e.target.files && e.target.files[0];
+        if (!file) return;
+        if (!file.type.startsWith("image/")) {
+          showToast("이미지 파일만 첨부할 수 있어요");
+          chatImageInput.value = "";
+          return;
+        }
+        try {
+          const dataUrl = await compressImageFile(file);
+          state.pendingImageData = dataUrl;
+          state.pendingImageName = file.name || "photo.jpg";
+          renderPendingImagePreview();
+          showToast("📷 사진을 첨부했어요! 메시지를 보내주세요");
+        } catch (err) {
+          showToast(err && err.message ? err.message : "사진을 불러오지 못했어요");
+          clearPendingImage();
+        }
+      });
+    }
+
+    if (chatImageClearBtn) {
+      chatImageClearBtn.addEventListener("click", () => {
+        clearPendingImage();
+      });
+    }
+
     document.getElementById("chatForm").addEventListener("submit", (e) => {
       e.preventDefault();
       const input = document.getElementById("chatInput");
       const val = input.value.trim();
-      if (!val) return;
+      const imgData = state.pendingImageData;
+      const imgName = state.pendingImageName;
+      if (!val && !imgData) return;
       input.value = "";
-      handleBotQuery(val);
+      clearPendingImage();
+      handleBotQuery(val, imgData, imgName);
+    });
+
+    // 화면이 꺼졌다 켜지거나 카톡 등 다른 앱에서 돌아왔을 때 즉시 작업 상태 재확인
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden && typeof state.livePollKick === "function") {
+        state.livePollKick();
+      }
+    });
+    window.addEventListener("online", () => {
+      if (typeof state.livePollKick === "function") {
+        state.livePollKick();
+      }
     });
 
     // 이벤트 위임: 찜하기 / 메모 / 복사
@@ -1845,7 +2098,9 @@
     renderLiveUi();
     initData();
     if (state.liveServerUrl) {
-      checkLiveConnection({ silent: !state.openedFromLiveLink });
+      checkLiveConnection({ silent: !state.openedFromLiveLink }).then((ok) => {
+        if (ok) resumePendingLiveJob();
+      });
     }
     registerSW();
   }

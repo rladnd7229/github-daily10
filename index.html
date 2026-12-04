@@ -175,7 +175,26 @@
 
         <div id="chatMessages" class="chat-messages" aria-live="polite"></div>
 
+        <div id="chatImagePreview" class="chat-image-preview hidden" aria-live="polite">
+          <img id="chatImageThumb" class="chat-image-thumb" alt="첨부할 사진 미리보기" />
+          <div class="chat-image-meta">
+            <span id="chatImageName" class="chat-image-name">사진 첨부됨</span>
+            <span class="chat-image-hint">전송 시 AI가 이 사진을 함께 보고 답해요</span>
+          </div>
+          <button id="chatImageClearBtn" class="chat-image-clear" type="button" aria-label="첨부 사진 취소">✕</button>
+        </div>
+
         <form id="chatForm" class="chat-composer">
+          <input id="chatImageInput" type="file" accept="image/*" class="hidden" />
+          <button
+            id="chatImageBtn"
+            class="chat-image-btn"
+            type="button"
+            title="사진 첨부 (라이브 연결 시 사용)"
+            aria-label="사진 첨부"
+          >
+            📷
+          </button>
           <input
             id="chatInput"
             class="chat-input"
