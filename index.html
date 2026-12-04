@@ -1,0 +1,180 @@
+<!DOCTYPE html>
+<html lang="ko" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#0f172a" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="깃허브 10선" />
+  <title>오늘의 깃허브 10선 — 내 손안의 아이디어 앱</title>
+  <link rel="manifest" href="./manifest.webmanifest" />
+  <link rel="icon" type="image/svg+xml" href="./icon.svg" />
+  <link rel="apple-touch-icon" href="./icon.svg" />
+  <link rel="stylesheet" href="./style.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- 상단 고정 헤더 -->
+    <header class="top-header">
+      <div class="header-row">
+        <div class="brand">
+          <span class="brand-icon" aria-hidden="true">🧭</span>
+          <div>
+            <h1 class="brand-title">오늘의 깃허브 10선</h1>
+            <p class="brand-sub" id="headerSubtitle">10살도 이해하는 쉬운 툴 브리핑</p>
+          </div>
+        </div>
+        <button id="nsfwQuickBtn" class="nsfw-pill active" type="button" aria-pressed="true" title="19금 항목 표시 스위치 (기본 켜짐)">
+          🔞 ON
+        </button>
+      </div>
+
+      <!-- 오늘 10선 전용 필터 영역 -->
+      <div id="feedControls" class="controls-bar">
+        <div class="controls-row">
+          <select id="dateSelect" class="date-select" aria-label="날짜 선택">
+            <option value="">불러오는 중...</option>
+          </select>
+          <div class="search-wrap">
+            <span class="search-icon" aria-hidden="true">🔍</span>
+            <input id="searchInput" class="search-input" type="search" placeholder="키워드 검색 (예: 크롤링, 돈, 영상)" autocomplete="off" />
+          </div>
+        </div>
+        <div id="categoryChips" class="chip-scroll" role="tablist" aria-label="분야 필터">
+          <button class="chip active" data-cat="all" type="button">전체</button>
+          <button class="chip" data-cat="money" type="button">💰 돈·비즈니스</button>
+          <button class="chip" data-cat="media" type="button">🎬 미디어</button>
+          <button class="chip" data-cat="ai" type="button">🤖 AI·자동화</button>
+          <button class="chip" data-cat="life" type="button">📱 생활·유틸</button>
+          <button class="chip" data-cat="awesome" type="button">📚 보물창고</button>
+          <button class="chip" data-cat="nsfw" type="button">🔞 19금</button>
+        </div>
+      </div>
+
+      <!-- 천재관점 30 전용 필터 영역 -->
+      <div id="geniusControls" class="controls-bar hidden">
+        <div class="controls-row">
+          <div class="search-wrap full">
+            <span class="search-icon" aria-hidden="true">🧠</span>
+            <input id="geniusSearchInput" class="search-input" type="search" placeholder="30가지 관점 검색 (예: 성인, 크롤링, 좋아요, 돈)" autocomplete="off" />
+          </div>
+        </div>
+        <div id="geniusCategoryChips" class="chip-scroll" role="tablist" aria-label="관점 분야 필터">
+          <button class="chip active" data-gcat="all" type="button">전체 30가지</button>
+          <button class="chip" data-gcat="money" type="button">💰 돈·장사</button>
+          <button class="chip" data-gcat="crawl" type="button">🕷️ 크롤링·수집</button>
+          <button class="chip" data-gcat="nsfw" type="button">🔞 19금·취향</button>
+          <button class="chip" data-gcat="media" type="button">🎬 콘텐츠·미디어</button>
+          <button class="chip" data-gcat="life" type="button">📱 생활·자동화</button>
+        </div>
+      </div>
+    </header>
+
+    <!-- 메인 콘텐츠 영역 -->
+    <main class="main-content">
+      <!-- 탭 1: 오늘의 깃허브 10선 (시안 A 카드 피드) -->
+      <section id="tabFeed" class="tab-panel active" aria-label="오늘의 깃허브 10선">
+        <div id="feedSummaryBar" class="summary-banner"></div>
+        <div id="feedList" class="card-feed"></div>
+      </section>
+
+      <!-- 탭 2: 잔머리 천재들의 새로운 관점 30가지 -->
+      <section id="tabGenius" class="tab-panel" aria-label="천재 관점 30가지">
+        <div class="summary-banner genius-banner">
+          <strong>🧠 잔머리 천재들의 비틀기 공식 30선</strong>
+          <p>도구는 만든 사람 뜻대로만 쓰라고 있는 게 아닙니다. 똑같은 툴을 완전히 다른 눈으로 비틀어 쓰는 30가지 발상을 10살도 이해하게 풀었습니다.</p>
+        </div>
+        <div id="geniusList" class="card-feed"></div>
+      </section>
+
+      <!-- 탭 3: 내 찜 & 아이디어 메모 -->
+      <section id="tabSaved" class="tab-panel" aria-label="내 찜과 메모">
+        <div class="saved-switch">
+          <button id="savedReposBtn" class="seg-btn active" type="button">⭐ 찜한 툴 (<span id="savedReposCount">0</span>)</button>
+          <button id="savedGeniusBtn" class="seg-btn" type="button">🧠 찜한 관점 (<span id="savedGeniusCount">0</span>)</button>
+        </div>
+        <div id="savedList" class="card-feed"></div>
+      </section>
+
+      <!-- 탭 4: 설정 및 10살 눈높이 도움말 -->
+      <section id="tabSettings" class="tab-panel" aria-label="설정과 도움말">
+        <div class="settings-card">
+          <h2>⚙️ 내 앱 설정</h2>
+          <div class="setting-item">
+            <div>
+              <strong>🔞 19금·무검열 항목 보기</strong>
+              <p>기본으로 항상 켜져 있습니다. 끄면 19금 카드만 잠시 숨깁니다.</p>
+            </div>
+            <label class="toggle">
+              <input id="nsfwToggle" type="checkbox" checked />
+              <span class="toggle-slider"></span>
+            </label>
+          </div>
+          <div class="setting-item">
+            <div>
+              <strong>🌙 어두운 화면 (다크 모드)</strong>
+              <p>버스·지하철에서 눈이 덜 피곤합니다.</p>
+            </div>
+            <label class="toggle">
+              <input id="themeToggle" type="checkbox" checked />
+              <span class="toggle-slider"></span>
+            </label>
+          </div>
+        </div>
+
+        <div class="settings-card">
+          <h2>💾 내 찜·메모 백업하기</h2>
+          <p class="helper-text">찜한 툴과 메모는 지금 쓰시는 폰에 자동 저장됩니다. 폰을 바꿀 때를 대비해 파일로 저장하거나 불러올 수 있어요.</p>
+          <div class="btn-row">
+            <button id="exportBtn" class="action-btn primary" type="button">⬇️ 백업 파일 저장</button>
+            <label class="action-btn secondary file-btn">
+              ⬆️ 백업 불러오기
+              <input id="importInput" type="file" accept="application/json" hidden />
+            </label>
+          </div>
+        </div>
+
+        <div class="settings-card">
+          <h2>🎒 10살도 이해하는 앱 사용법</h2>
+          <ol class="kid-guide">
+            <li><strong>깃허브가 뭔가요?</strong> 전 세계 똑똑한 사람들이 만든 <strong>공짜 도구 상자</strong>를 올려두는 창고예요.</li>
+            <li><strong>영어 몰라도 되나요?</strong> 네! 이 앱이 매일 아침 10개를 골라 <strong>초등학생도 아는 쉬운 한국어</strong>로 바꿔줍니다.</li>
+            <li><strong>💡 새로운 관점이 뭔가요?</strong> 예를 들어 "쇼핑몰 가격 모으는 로봇"을 "내 취미 사이트에서 내가 좋아하는 글만 모으는 로봇"으로 비틀어 쓰는 <strong>잔머리 아이디어</strong>예요.</li>
+            <li><strong>폰에 앱처럼 설치하려면?</strong>
+              <ul>
+                <li><strong>아이폰(사파리):</strong> 아래쪽 <code>공유(□↑)</code> 버튼 → <strong>홈 화면에 추가</strong></li>
+                <li><strong>갤럭시(크롬):</strong> 오른쪽 위 <code>⋮</code> 버튼 → <strong>홈 화면에 추가 / 앱 설치</strong></li>
+              </ul>
+            </li>
+          </ol>
+        </div>
+      </section>
+    </main>
+
+    <!-- 하단 고정 4탭 네비게이션 -->
+    <nav class="bottom-nav" aria-label="메인 메뉴">
+      <button class="nav-btn active" data-tab="Feed" type="button">
+        <span class="nav-ico">🏠</span>
+        <span class="nav-lbl">오늘 10선</span>
+      </button>
+      <button class="nav-btn" data-tab="Genius" type="button">
+        <span class="nav-ico">🧠</span>
+        <span class="nav-lbl">천재관점 30</span>
+      </button>
+      <button class="nav-btn" data-tab="Saved" type="button">
+        <span class="nav-ico">⭐</span>
+        <span class="nav-lbl">내 찜·메모</span>
+      </button>
+      <button class="nav-btn" data-tab="Settings" type="button">
+        <span class="nav-ico">⚙️</span>
+        <span class="nav-lbl">설정·도움</span>
+      </button>
+    </nav>
+
+    <div id="toast" class="toast" role="status" aria-live="polite"></div>
+  </div>
+
+  <script src="./app.js"></script>
+</body>
+</html>

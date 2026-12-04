@@ -1,0 +1,18 @@
+{
+  "name": "오늘의 깃허브 10선",
+  "short_name": "깃허브 10선",
+  "description": "10살도 이해하는 매일의 깃허브 툴 10선과 잔머리 천재들의 새로운 관점",
+  "start_url": "./index.html",
+  "display": "standalone",
+  "background_color": "#0b1120",
+  "theme_color": "#0f172a",
+  "orientation": "portrait",
+  "icons": [
+    {
+      "src": "./icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
